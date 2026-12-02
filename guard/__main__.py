@@ -6,6 +6,15 @@ import sys
 from guard.policy import Policy, evaluate, timestamp
 
 
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate JSON object key")
+        result[key] = value
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Fail-closed canary gate: PASS=0, FAIL=1, HOLD/invalid=2"
@@ -16,14 +25,18 @@ def main():
     parser.add_argument("--output", help="Write machine-readable report")
     args = parser.parse_args()
     try:
-        raw = json.loads(Path(args.policy).read_text()) if args.policy else {}
+        raw = (
+            json.loads(Path(args.policy).read_text(), object_pairs_hook=unique_object)
+            if args.policy
+            else {}
+        )
         if not isinstance(raw, dict) or set(raw) - {f.name for f in fields(Policy)}:
             raise ValueError("Unknown policy keys")
         policy = Policy(**raw)
         path = Path(args.evidence)
         if path.stat().st_size > 10 * 1024 * 1024:
             raise ValueError("Evidence exceeds 10 MiB")
-        evidence = json.loads(path.read_text())
+        evidence = json.loads(path.read_text(), object_pairs_hook=unique_object)
         result = evaluate(evidence, policy, timestamp(args.now) if args.now else None)
     except (ValueError, OSError, TypeError) as exc:
         result = {"schema_version": 1, "verdict": "HOLD", "reason": f"Invalid input: {exc}"}

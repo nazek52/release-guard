@@ -1,6 +1,9 @@
 from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, timezone, timedelta
+import json
+import subprocess
+import sys
 import pytest
 from guard.policy import Policy, evaluate, histogram_interval, InvalidEvidence, wilson
 
@@ -106,3 +109,51 @@ def test_histogram_rejects_nonmonotonic_and_missing_infinity():
 def test_zero_errors_has_nonzero_uncertainty():
     lower, upper = wilson(0, 100)
     assert lower == 0 and 0.03 < upper < 0.04
+
+
+def run_guard(tmp_path, evidence_json, policy_json=None):
+    evidence_path = tmp_path / "evidence.json"
+    evidence_path.write_text(evidence_json, encoding="utf-8")
+    command = [sys.executable, "-m", "guard", str(evidence_path), "--now", NOW.isoformat()]
+    if policy_json is not None:
+        policy_path = tmp_path / "policy.json"
+        policy_path.write_text(policy_json, encoding="utf-8")
+        command.extend(["--policy", str(policy_path)])
+    return subprocess.run(command, capture_output=True, text=True)
+
+
+@pytest.mark.parametrize(
+    "extra_evidence, policy_json",
+    [
+        ('"source":"sample","source":"sample",', None),
+        ('"metadata":{"label":"one","label":"two"},', "{}"),
+        ('"metadata":[{"label":"one","label":"two"}],', "{}"),
+        ("", '{"min_requests":300,"min_requests":300}'),
+        (r'"source":"sample","\u0073ource":"sample",', "{}"),
+    ],
+    ids=["no-policy", "nested-conflicting", "array-object", "policy", "escaped-name"],
+)
+def test_cli_rejects_duplicate_keys(tmp_path, extra_evidence, policy_json):
+    raw = "{" + extra_evidence + json.dumps(evidence())[1:]
+    result = run_guard(tmp_path, raw, policy_json)
+    report = json.loads(result.stdout)
+    assert result.stderr == ""
+    assert (result.returncode, report["verdict"]) == (2, "HOLD")
+    assert set(report) == {"schema_version", "verdict", "reason"}
+    assert report["schema_version"] == 1
+    assert "duplicate" in report["reason"].lower()
+
+
+@pytest.mark.parametrize("policy_json", [None, "{}", '{"min_requests":300}'])
+def test_cli_accepts_repeated_keys_in_separate_objects(tmp_path, policy_json):
+    raw = r'{"\u0073ource":"sample",' + json.dumps(evidence())[1:]
+    result = run_guard(tmp_path, raw, policy_json)
+    assert result.returncode == 0
+    assert json.loads(result.stdout)["verdict"] == "PASS"
+
+
+def test_cli_holds_on_empty_evidence(tmp_path):
+    result = run_guard(tmp_path, "{}")
+    report = json.loads(result.stdout)
+    assert (result.returncode, report["verdict"]) == (2, "HOLD")
+    assert "schema_version" in report["reason"]
